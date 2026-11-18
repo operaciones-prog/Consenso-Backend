@@ -84,25 +84,16 @@ namespace esupplier
             });
 
             // ===== CONFIGURACIÓN DE ALMACENAMIENTO (OneDrive/S3) =====
+            // Archivos de OC: Storage:Provider (destino de los archivos nuevos) y Storage:FallbackProvider
+            // (opcional, solo lectura/eliminación de archivos antiguos durante la migración).
+            // El Repositorio de usuario y el job de calificación siguen usando OneDrive directamente.
             services.Configure<StorageSettings>(Configuration.GetSection("Storage"));
+            FileStorageFactory.ValidarConfiguracion(Configuration.GetSection("Storage").Get<StorageSettings>() ?? new StorageSettings());
 
-            // Registrar servicios de almacenamiento
             services.AddScoped<OneDriveStorageService>();
             services.AddScoped<S3StorageService>();
-
-            // Registrar factory para selección dinámica
             services.AddScoped<FileStorageFactory>();
-
-            // Registrar servicio por defecto según configuración
-            var storageProvider = Configuration.GetSection("Storage:Provider").Value?.ToUpper() ?? "ONEDRIVE";
-            if (storageProvider == "S3")
-            {
-                services.AddScoped<IFileStorageService>(provider => provider.GetRequiredService<S3StorageService>());
-            }
-            else
-            {
-                services.AddScoped<IFileStorageService>(provider => provider.GetRequiredService<OneDriveStorageService>());
-            }
+            services.AddScoped<IFileStorageService>(provider => provider.GetRequiredService<FileStorageFactory>().GetStorageService());
             // ===== FIN CONFIGURACIÓN DE ALMACENAMIENTO =====
 
             services.AddControllers();

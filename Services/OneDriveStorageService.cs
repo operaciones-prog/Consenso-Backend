@@ -147,31 +147,26 @@ namespace esupplier.Services
 
             try
             {
-                string fullPath = $"{filePath.TrimEnd('/')}/{fileName}";
-
-                var driveItem = await _graphClient!.Users[_userEmail].Drive.Root
-                    .ItemWithPath(fullPath)
-                    .Request()
-                    .GetAsync();
-
-                if (driveItem != null)
+                DriveItem? driveItem = await ObtenerArchivoAsync(filePath, fileName);
+                if (driveItem == null)
                 {
-                    var stream = await _graphClient.Users[_userEmail].Drive.Items[driveItem.Id].Content.Request().GetAsync();
-
                     return new FileDownloadResult
                     {
-                        Success = true,
-                        FileStream = stream,
-                        FileName = driveItem.Name,
-                        ContentType = driveItem.File?.MimeType ?? "application/octet-stream",
-                        FileSize = driveItem.Size
+                        Success = false,
+                        NotFound = true,
+                        ErrorMessage = "Archivo no encontrado"
                     };
                 }
 
+                var stream = await _graphClient!.Users[_userEmail].Drive.Items[driveItem.Id].Content.Request().GetAsync();
+
                 return new FileDownloadResult
                 {
-                    Success = false,
-                    ErrorMessage = "Archivo no encontrado"
+                    Success = true,
+                    FileStream = stream,
+                    FileName = driveItem.Name,
+                    ContentType = driveItem.File?.MimeType ?? "application/octet-stream",
+                    FileSize = driveItem.Size
                 };
             }
             catch (Exception ex)
@@ -256,20 +251,14 @@ namespace esupplier.Services
 
             try
             {
-                string fullPath = $"{filePath.TrimEnd('/')}/{fileName}";
-
-                var driveItem = await _graphClient!.Users[_userEmail].Drive.Root
-                    .ItemWithPath(fullPath)
-                    .Request()
-                    .GetAsync();
-
-                if (driveItem != null)
+                DriveItem? driveItem = await ObtenerArchivoAsync(filePath, fileName);
+                if (driveItem == null)
                 {
-                    await _graphClient.Users[_userEmail].Drive.Items[driveItem.Id].Request().DeleteAsync();
-                    return true;
+                    return false;
                 }
 
-                return false;
+                await _graphClient!.Users[_userEmail].Drive.Items[driveItem.Id].Request().DeleteAsync();
+                return true;
             }
             catch (Exception ex)
             {
@@ -284,23 +273,57 @@ namespace esupplier.Services
 
             try
             {
-                string fullPath = $"{filePath.TrimEnd('/')}/{fileName}";
-
-                var driveItem = await _graphClient!.Users[_userEmail].Drive.Root
-                    .ItemWithPath(fullPath)
-                    .Request()
-                    .GetAsync();
-
-                return driveItem != null;
-            }
-            catch (ServiceException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
-            {
-                return false;
+                return await ObtenerArchivoAsync(filePath, fileName) != null;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error al verificar {Archivo} en OneDrive", fileName);
                 return false;
+            }
+        }
+
+        public async Task<FileItem?> GetFileInfoAsync(string filePath, string fileName)
+        {
+            await InitializeAsync();
+
+            DriveItem? item = await ObtenerArchivoAsync(filePath, fileName);
+            if (item == null) return null;
+
+            return new FileItem
+            {
+                Id = item.Id,
+                Name = item.Name,
+                Path = filePath,
+                FolderName = item.ParentReference?.Name ?? "",
+                Extension = Path.GetExtension(item.Name),
+                CreatedDate = item.CreatedDateTime?.DateTime,
+                Size = item.Size
+            };
+        }
+
+        /// <summary>
+        /// Busca el archivo por ruta. Devuelve null si OneDrive responde 404; los demás errores se propagan.
+        /// Si la ruta corresponde a una carpeta lanza excepción, para no descargar ni eliminar nunca una carpeta completa.
+        /// </summary>
+        private async Task<DriveItem?> ObtenerArchivoAsync(string filePath, string fileName)
+        {
+            string fullPath = $"{filePath.TrimEnd('/')}/{fileName}";
+            try
+            {
+                DriveItem item = await _graphClient!.Users[_userEmail].Drive.Root
+                    .ItemWithPath(fullPath)
+                    .Request()
+                    .GetAsync();
+
+                if (item != null && item.File == null)
+                {
+                    throw new InvalidOperationException($"La ruta '{fullPath}' corresponde a una carpeta, no a un archivo.");
+                }
+                return item;
+            }
+            catch (ServiceException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                return null;
             }
         }
     }

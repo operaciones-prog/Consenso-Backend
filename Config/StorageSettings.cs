@@ -3,6 +3,13 @@ namespace esupplier.Config
     public class StorageSettings
     {
         public string Provider { get; set; } = "OneDrive"; // "OneDrive" o "S3"
+
+        /// <summary>
+        /// Proveedor de respaldo para lectura (opcional). Si un archivo no está en <see cref="Provider"/>,
+        /// se busca aquí para descargarlo o eliminarlo. Los archivos nuevos siempre van a <see cref="Provider"/>.
+        /// Uso típico durante la migración: Provider = "S3", FallbackProvider = "OneDrive".
+        /// </summary>
+        public string? FallbackProvider { get; set; }
         public OneDriveSettings OneDrive { get; set; } = new();
         public S3Settings S3 { get; set; } = new();
     }

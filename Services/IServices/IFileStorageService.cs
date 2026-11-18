@@ -55,5 +55,13 @@ namespace esupplier.Services.IServices
         /// <param name="fileName">Nombre del archivo</param>
         /// <returns>True si existe</returns>
         Task<bool> FileExistsAsync(string filePath, string fileName);
+
+        /// <summary>
+        /// Obtiene los datos de un archivo (nombre, tamaño, fecha).
+        /// Devuelve null solo si el proveedor confirma que no existe; ante cualquier otro error lanza excepción.
+        /// </summary>
+        /// <param name="filePath">Ruta de la carpeta</param>
+        /// <param name="fileName">Nombre del archivo</param>
+        Task<FileItem?> GetFileInfoAsync(string filePath, string fileName);
     }
 }

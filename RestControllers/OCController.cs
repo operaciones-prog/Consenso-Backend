@@ -6,7 +6,6 @@ using esupplier.Services;
 using esupplier.Services.IServices;
 using esupplier.Utils;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Graph;
 using Newtonsoft.Json.Linq;
 
 namespace esupplier.RestControllers
@@ -22,25 +21,20 @@ namespace esupplier.RestControllers
         private readonly IConfiguracionService _ConfiguracionService;
         private readonly IConfiguration _configuration;
         private readonly IProveedorService _proveedorService;
-        private readonly IGraphClientProvider _graphProvider;
-        private readonly IHttpClientFactory _httpClientFactory;
+        private readonly IFileStorageService _storage;
         private readonly ILogger<OCController> _logger;
 
         public OCController(IOCService ocService, IConfiguracionService configuracionService, IConfiguration configuration,
-            IProveedorService proveedorService, IGraphClientProvider graphProvider, IHttpClientFactory httpClientFactory,
-            ILogger<OCController> logger)
+            IProveedorService proveedorService, IFileStorageService storage, ILogger<OCController> logger)
         {
             _OCService = ocService;
             _ConfiguracionService = configuracionService;
             _configuration = configuration;
             _proveedorService = proveedorService;
-            _graphProvider = graphProvider;
-            _httpClientFactory = httpClientFactory;
+            // OneDrive o S3 según Storage:Provider (con respaldo de lectura si Storage:FallbackProvider está definido)
+            _storage = storage;
             _logger = logger;
         }
-
-        // Unidad de OneDrive del buzón configurado (las credenciales se cargan al primer uso)
-        private IDriveRequestBuilder Drive => _graphProvider.Cliente.Users[_graphProvider.Correo].Drive;
 
         [HttpPost("buscarOC")]
         public async Task<ActionResult> buscarOC()
@@ -170,21 +164,10 @@ namespace esupplier.RestControllers
                     ruta += oc + "/";
                 }
 
-                using MemoryStream stream = new MemoryStream(byteArray);
-
-                var uploadSession = await Drive.Root
-                    .ItemWithPath(ruta + nombre_registro)
-                    .CreateUploadSession()
-                    .Request()
-                    .PostAsync();
-
-                var maxChunkSize = 320 * 1024; // Tamaño máximo del fragmento: 320 KB
-                var fileUploadTask = new LargeFileUploadTask<DriveItem>(uploadSession, stream, maxChunkSize);
-                var uploadResult = await fileUploadTask.UploadAsync();
-
-                if (!uploadResult.UploadSucceeded)
+                FileUploadResult subida = await _storage.UploadFileAsync(byteArray, nombre_registro, ruta);
+                if (!subida.Success)
                 {
-                    _logger.LogWarning("No se pudo subir a OneDrive el archivo {Archivo} de la OC {Oc}", nombre_registro, oc);
+                    _logger.LogWarning("No se pudo subir el archivo {Archivo} de la OC {Oc}: {Error}", nombre_registro, oc, subida.ErrorMessage);
                     return Ok(ApiRespuesta.Error("error al subir el archivo"));
                 }
 
@@ -194,8 +177,11 @@ namespace esupplier.RestControllers
                     return Ok(ApiRespuesta.ExitoConObjeto("Se subio el archivo correctamente", msj.data));
                 }
 
-                // No quedó registrado en BD: se elimina de OneDrive para no dejar huérfanos
-                await EliminarDeOneDriveSinError(uploadResult.ItemResponse?.Id, ruta + nombre_registro);
+                // No quedó registrado en BD: se elimina del almacenamiento para no dejar huérfanos
+                if (!await _storage.DeleteFileAsync(ruta, nombre_registro))
+                {
+                    _logger.LogError("No se pudo eliminar el archivo huérfano {Ruta}{Archivo}", ruta, nombre_registro);
+                }
                 return Ok(ApiRespuesta.Error(msj.mensaje));
             }
             catch (CampoRequeridoException ex)
@@ -230,38 +216,27 @@ namespace esupplier.RestControllers
                     nombre = (string)item["nombre"];
                 }
 
-                if (string.IsNullOrEmpty(ruta) || string.IsNullOrEmpty(nombre))
+                if (string.IsNullOrEmpty(nombre) || !DividirRuta(ruta, out string carpeta, out string archivo))
                 {
                     return NotFound();
                 }
 
-                try
+                FileDownloadResult descarga = await _storage.DownloadFileAsync(carpeta, archivo);
+                if (descarga.Success && descarga.FileStream != null)
                 {
-                    var driveItem = await Drive.Root.ItemWithPath(ruta).Request().GetAsync();
-
-                    if (driveItem == null)
-                    {
-                        _OCService.eliminarArchivoOc(id, Constantes.ADM_CLIENTE);
-                        return NotFound();
-                    }
-
-                    var downloadUrl = driveItem.AdditionalData["@microsoft.graph.downloadUrl"].ToString();
-
-                    HttpClient httpClient = _httpClientFactory.CreateClient();
-                    using var response = await httpClient.GetAsync(downloadUrl);
-                    if (response.IsSuccessStatusCode)
-                    {
-                        var fileBytes = await response.Content.ReadAsByteArrayAsync();
-                        return File(fileBytes, "application/octet-stream", nombre);
-                    }
-
-                    _logger.LogWarning("Descarga de OneDrive respondió {StatusCode} para el archivo {Id}", (int)response.StatusCode, id);
+                    // FileStreamResult libera el stream al terminar la respuesta
+                    return File(descarga.FileStream, "application/octet-stream", nombre);
                 }
-                catch (ServiceException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+
+                if (descarga.NotFound)
                 {
-                    // El archivo ya no existe en OneDrive: se depura el registro
-                    _logger.LogWarning("El archivo {Id} ({Ruta}) no existe en OneDrive; se elimina el registro", id, ruta);
+                    // No existe en ningún almacenamiento configurado: se depura el registro
+                    _logger.LogWarning("El archivo {Id} ({Ruta}) no existe en el almacenamiento; se elimina el registro", id, ruta);
                     _OCService.eliminarArchivoOc(id, Constantes.ADM_CLIENTE);
+                }
+                else
+                {
+                    _logger.LogWarning("No se pudo descargar el archivo {Id} ({Ruta}): {Error}", id, ruta, descarga.ErrorMessage);
                 }
             }
             catch (Exception ex)
@@ -284,7 +259,7 @@ namespace esupplier.RestControllers
                     return NotFound();
                 }
 
-                var files = new List<FilesEntry>();
+                var archivos = new List<(string Carpeta, string Archivo, string Nombre)>();
                 long tamanoTotal = 0;
 
                 foreach (JObject item in ListarDesdeMensaje(msj, "archivo"))
@@ -292,23 +267,27 @@ namespace esupplier.RestControllers
                     string ruta = (string)item["ruta"];
                     string nombre = (string)item["nombre"];
                     int id = (int)item["reg_id"];
+                    if (!DividirRuta(ruta, out string carpeta, out string archivo))
+                    {
+                        _logger.LogWarning("Ruta inválida para el archivo {Id}: {Ruta}", id, ruta);
+                        continue;
+                    }
+
                     try
                     {
-                        var driveItem = await Drive.Root.ItemWithPath(ruta).Request().GetAsync();
-                        if (driveItem != null)
+                        FileItem info = await _storage.GetFileInfoAsync(carpeta, archivo);
+                        if (info == null)
                         {
-                            files.Add(new FilesEntry(driveItem.Id, nombre));
-                            tamanoTotal += driveItem.Size ?? 0;
+                            _logger.LogWarning("El archivo {Id} ({Ruta}) no existe en el almacenamiento; se elimina el registro", id, ruta);
+                            _OCService.eliminarArchivoOc(id, Constantes.ADM_CLIENTE);
+                            continue;
                         }
-                    }
-                    catch (ServiceException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
-                    {
-                        _logger.LogWarning("El archivo {Id} ({Ruta}) no existe en OneDrive; se elimina el registro", id, ruta);
-                        _OCService.eliminarArchivoOc(id, Constantes.ADM_CLIENTE);
+                        archivos.Add((carpeta, archivo, nombre));
+                        tamanoTotal += info.Size ?? 0;
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogError(ex, "Error al obtener el archivo {Id} ({Ruta}) de OneDrive", id, ruta);
+                        _logger.LogError(ex, "Error al obtener el archivo {Id} ({Ruta}) del almacenamiento", id, ruta);
                     }
                 }
 
@@ -317,16 +296,25 @@ namespace esupplier.RestControllers
                     return ExcedeTamanoMasiva(oc, tamanoTotal);
                 }
 
+                var contenidos = new List<byte[]>(archivos.Count);
                 tamanoTotal = 0;
-                for (int i = 0; i < files.Count; i++)
+                foreach (var (carpeta, archivo, _) in archivos)
                 {
-                    using var fileStream = await Drive.Items[files[i].FileId].Content.Request().GetAsync();
-                    using var memoryStream = new MemoryStream();
-                    await fileStream.CopyToAsync(memoryStream);
-                    files[i].FileBytes = memoryStream.ToArray();
+                    FileDownloadResult descarga = await _storage.DownloadFileAsync(carpeta, archivo);
+                    if (!descarga.Success || descarga.FileStream == null)
+                    {
+                        throw new InvalidOperationException($"No se pudo descargar {carpeta}{archivo}: {descarga.ErrorMessage}");
+                    }
 
-                    // Control adicional por si OneDrive no informó el tamaño
-                    tamanoTotal += files[i].FileBytes.LongLength;
+                    using (var fileStream = descarga.FileStream)
+                    using (var memoryStream = new MemoryStream())
+                    {
+                        await fileStream.CopyToAsync(memoryStream);
+                        contenidos.Add(memoryStream.ToArray());
+                    }
+
+                    // Control adicional por si el almacenamiento no informó el tamaño
+                    tamanoTotal += contenidos[^1].LongLength;
                     if (tamanoTotal > TamanoMaximoDescargaMasivaBytes)
                     {
                         return ExcedeTamanoMasiva(oc, tamanoTotal);
@@ -338,14 +326,14 @@ namespace esupplier.RestControllers
                 {
                     using (var archive = new ZipArchive(memoryStream, ZipArchiveMode.Create, true))
                     {
-                        for (int i = 0; i < files.Count; i++)
+                        for (int i = 0; i < archivos.Count; i++)
                         {
                             // Solo el nombre, sin rutas, para que el zip no extraiga fuera de su carpeta
-                            string nombreEntrada = Path.GetFileName((files[i].FileName ?? "archivo").Replace('\\', '/'));
+                            string nombreEntrada = Path.GetFileName((archivos[i].Nombre ?? "archivo").Replace('\\', '/'));
                             var zipEntry = archive.CreateEntry((i + 1) + "_" + nombreEntrada);
                             using (var entryStream = zipEntry.Open())
                             {
-                                entryStream.Write(files[i].FileBytes, 0, files[i].FileBytes.Length);
+                                entryStream.Write(contenidos[i], 0, contenidos[i].Length);
                             }
                         }
                     }
@@ -389,19 +377,22 @@ namespace esupplier.RestControllers
                     ruta = (string)item["ruta"];
                 }
 
-                if (string.IsNullOrEmpty(ruta))
+                if (!DividirRuta(ruta, out string carpeta, out string archivo))
                 {
                     return Ok(ApiRespuesta.Error("archivo no encontrado"));
                 }
 
-                // Primero BD: si luego falla OneDrive solo queda un archivo sin referencia (se registra en log)
+                // Primero BD: si luego falla el almacenamiento solo queda un archivo sin referencia (se registra en log)
                 Mensaje eliminarM = _OCService.eliminarArchivoOc(id, Constantes.ADM_CLIENTE);
                 if (!eliminarM.tipo.Equals("S"))
                 {
                     return Ok(ApiRespuesta.Error(eliminarM.mensaje));
                 }
 
-                await EliminarDeOneDriveSinError(null, ruta);
+                if (!await _storage.DeleteFileAsync(carpeta, archivo))
+                {
+                    _logger.LogWarning("El archivo {Ruta} no se eliminó del almacenamiento (no existía o hubo error); queda sin referencia en BD", ruta);
+                }
 
                 return Ok(ApiRespuesta.Exito(eliminarM.mensaje));
             }
@@ -469,29 +460,21 @@ namespace esupplier.RestControllers
             return arreglo?.OfType<JObject>() ?? Enumerable.Empty<JObject>();
         }
 
-        /// <summary>Elimina un archivo de OneDrive por id o por ruta; los errores solo se registran en el log.</summary>
-        private async Task EliminarDeOneDriveSinError(string itemId, string ruta)
+        /// <summary>
+        /// Divide la ruta completa guardada en BD (carpeta + nombre registrado, la misma que usaba OneDrive) en carpeta y archivo.
+        /// Devuelve false si la ruta está vacía o termina en '/', es decir, si no apunta a un archivo.
+        /// </summary>
+        private static bool DividirRuta(string ruta, out string carpeta, out string archivo)
         {
-            try
-            {
-                if (string.IsNullOrEmpty(itemId))
-                {
-                    var driveItem = await Drive.Root.ItemWithPath(ruta).Request().GetAsync();
-                    itemId = driveItem?.Id;
-                }
-                if (!string.IsNullOrEmpty(itemId))
-                {
-                    await Drive.Items[itemId].Request().DeleteAsync();
-                }
-            }
-            catch (ServiceException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
-            {
-                _logger.LogWarning("El archivo {Ruta} ya no existía en OneDrive", ruta);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "No se pudo eliminar de OneDrive el archivo {Ruta}; queda sin referencia en BD", ruta);
-            }
+            carpeta = "";
+            archivo = "";
+            if (string.IsNullOrWhiteSpace(ruta)) return false;
+
+            string normalizada = ruta.Replace('\\', '/');
+            int ultima = normalizada.LastIndexOf('/');
+            carpeta = ultima >= 0 ? normalizada.Substring(0, ultima + 1) : "";
+            archivo = normalizada.Substring(ultima + 1);
+            return archivo.Length > 0;
         }
 
         private ObjectResult ExcedeTamanoMasiva(string oc, long tamano)

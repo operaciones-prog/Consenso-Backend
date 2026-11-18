@@ -112,7 +112,8 @@ namespace esupplier.Services
                     ContentType = GetContentType(fileName),
                     Metadata =
                     {
-                        ["original-name"] = fileName,
+                        // Los metadatos de S3 solo admiten ASCII: se codifica para nombres con tildes/ñ.
+                        ["original-name"] = Uri.EscapeDataString(fileName),
                         ["upload-date"] = DateTime.UtcNow.ToString("O")
                     }
                 };
@@ -167,6 +168,7 @@ namespace esupplier.Services
                 return new FileDownloadResult
                 {
                     Success = false,
+                    NotFound = true,
                     ErrorMessage = "Archivo no encontrado"
                 };
             }
@@ -223,11 +225,19 @@ namespace esupplier.Services
                     MaxKeys = 1000
                 };
 
-                var response = await Cliente.ListObjectsV2Async(request);
+                // S3 devuelve como máximo 1000 objetos por página
+                var objetos = new List<S3Object>();
+                ListObjectsV2Response response;
+                do
+                {
+                    response = await Cliente.ListObjectsV2Async(request);
+                    if (response.S3Objects != null) objetos.AddRange(response.S3Objects);
+                    request.ContinuationToken = response.NextContinuationToken;
+                } while (response.IsTruncated == true);
 
                 var fileList = new List<FileItem>();
 
-                foreach (var s3Object in response.S3Objects)
+                foreach (var s3Object in objetos)
                 {
                     // Filtrar carpetas (keys que terminan en /)
                     if (s3Object.Key.EndsWith("/"))
@@ -300,6 +310,35 @@ namespace esupplier.Services
             {
                 _logger.LogError(ex, "Error al verificar {Archivo} en S3", fileName);
                 return false;
+            }
+        }
+
+        public async Task<FileItem?> GetFileInfoAsync(string filePath, string fileName)
+        {
+            string key = NormalizePath(filePath, fileName);
+            try
+            {
+                var metadata = await Cliente.GetObjectMetadataAsync(new GetObjectMetadataRequest
+                {
+                    BucketName = _s3Settings.BucketName,
+                    Key = key
+                });
+
+                return new FileItem
+                {
+                    Id = metadata.ETag?.Trim('"') ?? "",
+                    Name = fileName,
+                    Path = filePath,
+                    FolderName = Path.GetFileName(Path.GetDirectoryName(key)) ?? "",
+                    Extension = Path.GetExtension(fileName),
+                    CreatedDate = metadata.LastModified,
+                    Size = metadata.ContentLength
+                };
+            }
+            catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                // Nota: sin permiso s3:ListBucket, S3 responde 403 (no 404) para objetos inexistentes y se propaga como error.
+                return null;
             }
         }
     }

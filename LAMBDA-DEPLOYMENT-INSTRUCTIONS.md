@@ -130,6 +130,41 @@ Value: Production
 
 3. Click **"Save"**
 
+### 2.7 (Opcional) Guardar los archivos de OC en S3
+
+Por defecto los archivos de OC se guardan en OneDrive. Para que los **nuevos** archivos vayan a S3 y los antiguos se sigan leyendo de OneDrive, se agregan estas variables:
+
+```
+Key: Storage__Provider
+Value: S3
+
+Key: Storage__FallbackProvider
+Value: OneDrive
+
+Key: Storage__S3__BucketName
+Value: consenso-documents
+
+Key: Storage__S3__Region
+Value: us-east-1
+```
+
+- **Subida:** siempre va al proveedor principal (S3). La clave del objeto es `Storage:S3:BasePrefix` + la misma ruta de carpeta que se usaba en OneDrive.
+- **Descarga y eliminación:** primero se busca en S3; si S3 confirma que el archivo no existe (404), se busca en OneDrive. La eliminación borra en ambos.
+- **Lo que no cambia:** el Repositorio de usuario (`api/Repositorio/*`) y el job de calificación (Excel) siguen usando OneDrive.
+- **Migración de archivos antiguos:** cuando se copien a S3 con la misma ruta (`BasePrefix` + ruta de OneDrive), se puede dejar `Storage__FallbackProvider` vacío.
+
+El rol de ejecución de la Lambda de la API necesita este permiso:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"],
+  "Resource": ["arn:aws:s3:::consenso-documents", "arn:aws:s3:::consenso-documents/*"]
+}
+```
+
+> ⚠️ `s3:ListBucket` es necesario: sin él, S3 responde 403 en lugar de 404 para un archivo inexistente. En ese caso la API lo trata como un error (no busca en OneDrive ni depura el registro).
+
 ---
 
 ## 🔌 PASO 3: CREAR API GATEWAY
