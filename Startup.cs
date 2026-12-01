@@ -96,6 +96,10 @@ namespace esupplier
             services.AddScoped<IFileStorageService>(provider => provider.GetRequiredService<FileStorageFactory>().GetStorageService());
             // ===== FIN CONFIGURACIÓN DE ALMACENAMIENTO =====
 
+            // Estado del servicio (bloqueo por falta de pago). Apagar con EstadoServicio:Habilitado=false.
+            services.AddSingleton<IEstadoServicioRepository, EstadoServicioRepository>();
+            services.AddSingleton<IEstadoServicioService, EstadoServicioService>();
+
             services.AddControllers();
 
             
@@ -202,6 +206,9 @@ namespace esupplier
             app.UseHttpsRedirection();
 
             app.UseCors(MyAllowSpecificOrigins);
+
+            // Después de CORS (el 402 debe llevar cabeceras CORS) y antes de auth (bloquea también el login).
+            app.UseMiddleware<EstadoServicioMiddleware>();
 
             app.UseRouting();
 
