@@ -1,12 +1,9 @@
-﻿using System.IdentityModel.Tokens.Jwt;
-using System.Security.Claims;
-using System.Text;
-using esupplier.Models;
-using esupplier.Models.Response;
+﻿using esupplier.Models.Response;
 using esupplier.Services.IServices;
+using esupplier.Utils;
 using Microsoft.AspNetCore.Authorization;
+using esupplier.Middleware.Autorizacion;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.IdentityModel.Tokens;
 using Newtonsoft.Json.Linq;
 
 namespace esupplier.ResControllers
@@ -15,153 +12,73 @@ namespace esupplier.ResControllers
     [ApiController]
     public class UsuarioController : ControllerBase
     {
-        private IUsuarioService _UsuarioService;
-        private readonly IConfiguration _config;
-        public UsuarioController(IUsuarioService usuarioService, IConfiguration config)
+        private readonly IUsuarioService _UsuarioService;
+        private readonly ILogger<UsuarioController> _logger;
+
+        public UsuarioController(IUsuarioService usuarioService, ILogger<UsuarioController> logger)
         {
             _UsuarioService = usuarioService;
-            _config = config;
+            _logger = logger;
         }
 
         [HttpPost("validarUsuario")]
-        public ActionResult validarUsuario()
-        {
-            string rpta = "";
-            try
-            {
-                StreamReader reader = new StreamReader(Request.Body, Encoding.UTF8);
-                string content = reader.ReadToEndAsync().Result.ToString();
-                JObject jObject = JObject.Parse(content);
-
-                Mensaje msj = new Mensaje();
-                msj = _UsuarioService.validarUsuario(jObject);
-
-                if (msj.tipo.Equals("S"))
-                {
-                    rpta = "{\"message\":\"" + msj.mensaje + "\",\"type\":\"S\",\"data\":{" + msj.data + "}}";
-                }
-                else
-                {
-                    rpta = "{\"message\":\"" + msj.mensaje + "\",\"type\":\"E\"}";
-                }
-
-            }
-            catch (Exception e)
-            {
-                rpta = "{\"message\":\"" + e.ToString() + "\",\"type\":\"E\"}";
-            }
-
-            return Ok(rpta);
-        }
-
-        [HttpPost("listarUsuario")]
-        public ActionResult listarUsuario()
-        {
-            string rpta = "";
-            try
-            {
-                StreamReader reader = new StreamReader(Request.Body, Encoding.UTF8);
-                string content = reader.ReadToEndAsync().Result.ToString();
-                JObject jObject = JObject.Parse(content);
-
-                Mensaje msj = new Mensaje();
-                msj = _UsuarioService.listarUsuario(jObject);
-
-                if (msj.tipo.Equals("S"))
-                {
-                    rpta = "{\"message\":\"" + msj.mensaje + "\",\"type\":\"S\",\"data\":{" + msj.data + "}}";
-                }
-                else
-                {
-                    rpta = "{\"message\":\"" + msj.mensaje + "\",\"type\":\"E\"}";
-                }
-
-            }
-            catch (Exception e)
-            {
-                rpta = "{\"message\":\"" + e.ToString() + "\",\"type\":\"E\"}";
-            }
-
-            return Ok(rpta);
-        }
-
-        [HttpPost("mantenerUsuario")]
-        public ActionResult mantenerUsuario()
-        {
-            string rpta = "";
-            try
-            {
-                StreamReader reader = new StreamReader(Request.Body, Encoding.UTF8);
-                string content = reader.ReadToEndAsync().Result.ToString();
-                JObject jObject = JObject.Parse(content);
-
-                Mensaje msj = new Mensaje();
-                msj = _UsuarioService.mantenerUsuario(jObject);
-
-                if (msj.tipo.Equals("S"))
-                {
-                    rpta = "{\"message\":\"" + msj.mensaje + "\",\"type\":\"S\"}";
-                }
-                else
-                {
-                    rpta = "{\"message\":\"" + msj.mensaje + "\",\"type\":\"E\"}";
-                }
-
-            }
-            catch (Exception e)
-            {
-                rpta = "{\"message\":\"" + e.ToString() + "\",\"type\":\"E\"}";
-            }
-
-            return Ok(rpta);
-        }
-        /*
-        [HttpPost("login")]
         [AllowAnonymous]
-        public IActionResult Login([FromBody] LoginModel login)
+        public async Task<ActionResult> validarUsuario()
         {
-            IActionResult response = Unauthorized();
-            var user = AuthenticateUser(login);
-
-            if (user != null)
+            try
             {
-                var tokenString = GenerateJWTToken(user);
-                response = Ok(new { token = tokenString });
+                JObject jObject = await JsonUtil.LeerBodyAsync(Request);
+                Mensaje msj = _UsuarioService.validarUsuario(jObject);
+                return Ok(ApiRespuesta.DesdeMensajeConObjeto(msj));
             }
-
-            return response;
+            catch (CampoRequeridoException ex)
+            {
+                return Ok(ApiRespuesta.Error(ex.Message));
+            }
+            catch (Exception ex)
+            {
+                return Ok(ApiRespuesta.ErrorInesperado(_logger, ex, "Usuario/validarUsuario"));
+            }
         }
 
-        private UsuarioModel AuthenticateUser(LoginModel login)
+        [SoloInternos]
+        [HttpPost("listarUsuario")]
+        public async Task<ActionResult> listarUsuario()
         {
-            // Aquí deberías autenticar al usuario, por ejemplo, consultando una base de datos o algún otro medio.
-            // En este ejemplo, solo estamos comprobando si las credenciales son "admin" y "admin".
-            if (login.usuario == "admin" && login.clave == "admin")
+            try
             {
-                return new UsuarioModel { id =1, usuario = "admin" };
+                JObject jObject = await JsonUtil.LeerBodyAsync(Request);
+                Mensaje msj = _UsuarioService.listarUsuario(jObject);
+                return Ok(ApiRespuesta.DesdeMensajeConObjeto(msj));
             }
-            return null;
+            catch (CampoRequeridoException ex)
+            {
+                return Ok(ApiRespuesta.Error(ex.Message));
+            }
+            catch (Exception ex)
+            {
+                return Ok(ApiRespuesta.ErrorInesperado(_logger, ex, "Usuario/listarUsuario"));
+            }
         }
 
-        private string GenerateJWTToken(UsuarioModel user)
+        [SoloInternos]
+        [HttpPost("mantenerUsuario")]
+        public async Task<ActionResult> mantenerUsuario()
         {
-            var securityKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_config["Jwt:Key"]));
-            var credentials = new SigningCredentials(securityKey, SecurityAlgorithms.HmacSha256);
-
-            var claims = new List<Claim>
-        {
-            new Claim("usuario", user.usuario),
-            new Claim("id", ""+user.id),
-            // Puedes añadir más claims según necesites.
-        };
-
-            var token = new JwtSecurityToken(_config["Jwt:Issuer"],
-              _config["Jwt:Issuer"],
-              claims,
-              expires: DateTime.Now.AddMinutes(30),
-              signingCredentials: credentials);
-
-            return new JwtSecurityTokenHandler().WriteToken(token);
-        }*/
+            try
+            {
+                JObject jObject = await JsonUtil.LeerBodyAsync(Request);
+                Mensaje msj = _UsuarioService.mantenerUsuario(jObject);
+                return Ok(ApiRespuesta.DesdeMensaje(msj));
+            }
+            catch (CampoRequeridoException ex)
+            {
+                return Ok(ApiRespuesta.Error(ex.Message));
+            }
+            catch (Exception ex)
+            {
+                return Ok(ApiRespuesta.ErrorInesperado(_logger, ex, "Usuario/mantenerUsuario"));
+            }
+        }
     }
 }

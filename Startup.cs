@@ -1,8 +1,15 @@
-﻿using esupplier.Job;
+﻿using esupplier.Config;
+using esupplier.Job;
 using esupplier.Repositorys;
 using esupplier.Repositorys.IRepositorys;
 using esupplier.Services;
 using esupplier.Services.IServices;
+using System.Text;
+using esupplier.Middleware;
+using esupplier.Utils;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 
 namespace esupplier
@@ -12,6 +19,8 @@ namespace esupplier
         readonly string MyAllowSpecificOrigins = "_myAllowSpecificOrigins";
         public Startup(IConfiguration configuration)
         {
+            // Necesario para que ExcelDataReader lea archivos .xls en .NET 8
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             Configuration = configuration;
         }
 
@@ -20,14 +29,24 @@ namespace esupplier
         // This method gets called by the runtime. Use this method to add services to the container.
         public void ConfigureServices(IServiceCollection services)
         {
-            services.AddCors(options =>
+            // Orígenes permitidos por entorno (Cors:Origins). Si no se configuran, se usan los históricos.
+            string[] origenes = Configuration.GetSection("Cors:Origins").Get<string[]>();
+            if (origenes == null || origenes.Length == 0)
             {
-                options.AddPolicy(name: MyAllowSpecificOrigins,
-                    builder => builder.WithOrigins("http://localhost:4200",
+                origenes = new[]
+                {
+                    "http://localhost:4200",
                     "https://consenso-ec-qas.netlify.app",
                     "https://concenso-ec-dev.netlify.app",
                     "https://consenso-web.vercel.app",
-                    "https://consenso.esupplier.biz")
+                    "https://consenso.esupplier.biz",
+                    "https://consenso.esupplier.net"
+                };
+            }
+            services.AddCors(options =>
+            {
+                options.AddPolicy(name: MyAllowSpecificOrigins,
+                    builder => builder.WithOrigins(origenes)
                 .AllowAnyHeader()
                 .AllowAnyMethod());
             });
@@ -48,40 +67,165 @@ namespace esupplier
             services.AddScoped<IRepositorioService, RepositorioService>();
             services.AddScoped<IRepositorioRepository, RepositorioRepository>();
             services.AddScoped<IHeaderService, HeaderService>();
+            services.AddScoped<esupplier.Services.Auth.IUsuarioActual, esupplier.Services.Auth.UsuarioActual>();
+            // Complementos IA
+            services.AddScoped<esupplier.Services.Auth.IdentidadSolicitud>();
+            services.AddScoped<IIARepository, IARepository>();
+            services.AddScoped<IIAService, IAService>();
+            services.AddScoped<IPagosIAService, PagosIAService>();
+            services.AddScoped<esupplier.Services.IA.FuenteDatosIA>();
+            services.AddScoped<esupplier.Services.IA.IMotorAgentesIA, esupplier.Services.IA.MotorAgentesIA>();
+            services.AddScoped<esupplier.Services.IA.IAgentesIAService, esupplier.Services.IA.AgentesIAService>();
+            services.AddScoped<esupplier.Services.IA.IConsumoIAService, esupplier.Services.IA.ConsumoIAService>();
+            services.AddSingleton<esupplier.Services.IA.IAlmacenSecretos, esupplier.Services.IA.AlmacenSecretosAws>();
+            services.AddSingleton<esupplier.Services.IA.IVerificadorClaveIA, esupplier.Services.IA.VerificadorClaveIA>();
+            // Planes de IA con tarjeta (Kushki). Llaves: las configura el administrador de plataforma
+            // (Plataforma > Pago con tarjeta); respaldo: Kushki:* en secretos, no en appsettings.
+            services.AddScoped<IPlanIARepository, PlanIARepository>();
+            services.AddScoped<esupplier.Services.IA.IConfiguracionKushki, esupplier.Services.IA.ConfiguracionKushki>();
+            services.AddScoped<esupplier.Services.IA.IPlanIAService, esupplier.Services.IA.PlanIAService>();
+            services.AddScoped<esupplier.Services.IA.IKushkiPlataformaService, esupplier.Services.IA.KushkiPlataformaService>();
+            services.AddHttpClient<esupplier.Services.IA.IKushkiCliente, esupplier.Services.IA.KushkiCliente>();
+
+            // Cliente de Microsoft Graph compartido (credenciales y token cacheados)
+            services.AddSingleton<IGraphClientProvider, GraphClientProvider>();
+
+            // Cliente HTTP para SAP CPI con timeout menor al de API Gateway (30 s)
+            services.AddHttpClient(Constantes.HTTP_CLIENT_SAP, client =>
+            {
+                int timeout = Configuration.GetValue<int?>("Http:TimeoutSeconds") ?? 25;
+                client.Timeout = TimeSpan.FromSeconds(timeout);
+                string autorizacion = Configuration["Http:Autorizacion"];
+                if (!string.IsNullOrWhiteSpace(autorizacion))
+                {
+                    client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", autorizacion);
+                }
+            });
+
+            // ===== CONFIGURACIÓN DE ALMACENAMIENTO (OneDrive/S3) =====
+            services.Configure<StorageSettings>(Configuration.GetSection("Storage"));
+
+            // Registrar servicios de almacenamiento
+            services.AddScoped<OneDriveStorageService>();
+            services.AddScoped<S3StorageService>();
+
+            // Registrar factory para selección dinámica
+            services.AddScoped<FileStorageFactory>();
+
+            // Registrar servicio por defecto según configuración
+            var storageProvider = Configuration.GetSection("Storage:Provider").Value?.ToUpper() ?? "ONEDRIVE";
+            if (storageProvider == "S3")
+            {
+                services.AddScoped<IFileStorageService>(provider => provider.GetRequiredService<S3StorageService>());
+            }
+            else
+            {
+                services.AddScoped<IFileStorageService>(provider => provider.GetRequiredService<OneDriveStorageService>());
+            }
+            // ===== FIN CONFIGURACIÓN DE ALMACENAMIENTO =====
+
             services.AddControllers();
-            services.AddHostedService<ProveedorJobs>();
+
+            
             services.AddSwaggerGen(c =>
             {
-                c.SwaggerDoc("v1", new OpenApiInfo { Title = "esupplier", Version = "v1" });
-            });
-           /* string secretKey = Configuration["Jwt:Key"];
+                // Configuración básica del documento Swagger
+                c.SwaggerDoc("v1", new OpenApiInfo 
+                { 
+                    Title = "Consenso API", 
+                    Version = "v1",
+                    Description = "API para el sistema de gestión de consenso",
+                    Contact = new OpenApiContact
+                    {
+                        Name = "Consenso Team",
+                        Email = "support@consenso.com"
+                    }
+                });
 
-            var tokenValidationParameters = new TokenValidationParameters
+                // Incluir XML comments para documentación
+                var xmlFile = $"{System.Reflection.Assembly.GetExecutingAssembly().GetName().Name}.xml";
+                var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
+                c.IncludeXmlComments(xmlPath, includeControllerXmlComments: true);
+
+                // Configurar respuestas detalladas para endpoints
+                c.EnableAnnotations();
+                
+                // Configuración de schemas personalizados
+                c.CustomSchemaIds(type => type.FullName);
+                
+                // Ignorar propiedades nulas en los schemas
+                c.UseAllOfToExtendReferenceSchemas();
+                c.SupportNonNullableReferenceTypes();
+                
+                // Configuración de seguridad para JWT (si aplica)
+                c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+                {
+                    Description = "JWT Authorization header using the Bearer scheme. Example: \"Authorization: Bearer {token}\"",
+                    Name = "Authorization",
+                    In = ParameterLocation.Header,
+                    Type = SecuritySchemeType.ApiKey,
+                    Scheme = "Bearer"
+                });
+
+                c.AddSecurityRequirement(new OpenApiSecurityRequirement
+                {
+                    {
+                        new OpenApiSecurityScheme
+                        {
+                            Reference = new OpenApiReference
+                            {
+                                Type = ReferenceType.SecurityScheme,
+                                Id = "Bearer"
+                            }
+                        },
+                        Array.Empty<string>()
+                    }
+                });
+            });
+            // ===== AUTENTICACIÓN JWT =====
+            // Auth:Enabled=false (por defecto) mantiene la API abierta mientras el frontend se adapta.
+            // Con Auth:Enabled=true todos los endpoints exigen token, salvo los marcados [AllowAnonymous].
+            bool authHabilitada = Configuration.GetValue<bool>("Auth:Enabled");
+            string jwtKey = Configuration["Jwt:Key"];
+            if (authHabilitada && (string.IsNullOrWhiteSpace(jwtKey) || jwtKey.Length < 32))
             {
-                ValidateIssuer = true,
-                ValidateAudience = true,
-                ValidateIssuerSigningKey = true,
-                ValidIssuer = Configuration["Jwt:Issuer"],
-                ValidAudience = Configuration["Jwt:Issuer"],
-                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secretKey))
-            };
+                throw new InvalidOperationException("Auth:Enabled=true requiere Jwt:Key con al menos 32 caracteres.");
+            }
+            byte[] claveFirma = string.IsNullOrWhiteSpace(jwtKey)
+                ? System.Security.Cryptography.RandomNumberGenerator.GetBytes(64) // sin clave configurada: ningún token externo es válido
+                : Encoding.UTF8.GetBytes(jwtKey);
 
             services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
                 .AddJwtBearer(options =>
                 {
-                    options.TokenValidationParameters = tokenValidationParameters;
+                    options.TokenValidationParameters = new TokenValidationParameters
+                    {
+                        ValidateIssuer = true,
+                        ValidateAudience = true,
+                        ValidateLifetime = true,
+                        ValidateIssuerSigningKey = true,
+                        ValidIssuer = Configuration["Jwt:Issuer"] ?? "consenso-api",
+                        ValidAudience = Configuration["Jwt:Audience"] ?? "consenso-web",
+                        IssuerSigningKey = new SymmetricSecurityKey(claveFirma),
+                        ClockSkew = TimeSpan.FromMinutes(1)
+                    };
                 });
 
-            services.AddAuthorization();*/
+            services.AddAuthorization(options =>
+            {
+                if (authHabilitada)
+                {
+                    options.FallbackPolicy = new AuthorizationPolicyBuilder()
+                        .RequireAuthenticatedUser()
+                        .Build();
+                }
+            });
         }
 
         // This method gets called by the runtime. Use this method to configure the HTTP request pipeline.
         public void Configure(IApplicationBuilder app, IWebHostEnvironment env)
         {
-            if (env.IsDevelopment())
-            {
-                app.UseDeveloperExceptionPage();
-            }
+            app.UseMiddleware<ExcepcionGlobalMiddleware>();
 
             app.UseHttpsRedirection();
 
@@ -89,16 +233,20 @@ namespace esupplier
 
             app.UseRouting();
 
-            //app.UseAuthentication();
+            app.UseAuthentication();
 
             app.UseAuthorization();
 
-            app.UseSwagger();
-
-            app.UseSwaggerUI(c =>
+            // Swagger solo en Development o si se habilita explícitamente (Swagger:Enabled=true)
+            if (env.IsDevelopment() || Configuration.GetValue<bool>("Swagger:Enabled"))
             {
-                c.SwaggerEndpoint("/swagger/v1/swagger.json", "esupplier v1");
-            });
+                app.UseSwagger();
+
+                app.UseSwaggerUI(c =>
+                {
+                    c.SwaggerEndpoint("/swagger/v1/swagger.json", "esupplier v1");
+                });
+            }
 
             app.UseEndpoints(endpoints =>
             {
